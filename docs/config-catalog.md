@@ -182,6 +182,14 @@ export interface Config {
    * configured root. False mounts a roster over `roots` alone.
    */
   includeUserRoot: boolean
+  /**
+   * Deadline for one standing mount attempt, in milliseconds. A composition
+   * that never settles (a stuck module import, a wedged plugin) must fail
+   * loud and release the standing slot so a later session retries, never
+   * poison every session of the preset.
+   * @default 60000
+   */
+  mountTimeoutMs?: number
 }
 
 /** One directory scanned for preset subdirectories. */
@@ -750,6 +758,14 @@ export interface Config {
    * @default 1024
    */
   coldBlankProbeMaxBytes?: number
+  /**
+   * Deadline for one session create/resume attempt, in milliseconds. An
+   * attempt that never settles (a wedged agent rebuild, a stuck preset mount)
+   * must fail loud and release the single-flight slot so the next request
+   * retries, never poison every request for the session.
+   * @default 120000
+   */
+  sessionCreateTimeoutMs?: number
 }
 ```
 

@@ -59,6 +59,14 @@ export interface Config {
    * @default 1024
    */
   coldBlankProbeMaxBytes?: number
+  /**
+   * Deadline for one session create/resume attempt, in milliseconds. An
+   * attempt that never settles (a wedged agent rebuild, a stuck preset mount)
+   * must fail loud and release the single-flight slot so the next request
+   * retries, never poison every request for the session.
+   * @default 120000
+   */
+  sessionCreateTimeoutMs?: number
 }
 
 /**
@@ -77,6 +85,7 @@ export class ApiProxyService extends Service implements ApiProxy {
     sessionExportCompressionLevel: z.number().step(1).min(0).max(9)
       .default(DEFAULT_SESSION_LOG_COMPRESSION_LEVEL) as z<SessionLogCompressionLevel>,
     coldBlankProbeMaxBytes: z.natural().default(DEFAULT_COLD_BLANK_PROBE_MAX_BYTES),
+    sessionCreateTimeoutMs: z.natural().default(120_000),
   })
 
   readonly sessions: ApiProxy['sessions']
@@ -106,6 +115,9 @@ export class ApiProxyService extends Service implements ApiProxy {
       ...(config.coldBlankProbeMaxBytes === undefined
         ? {}
         : { coldBlankProbeMaxBytes: config.coldBlankProbeMaxBytes }),
+      ...(config.sessionCreateTimeoutMs === undefined
+        ? {}
+        : { sessionCreateTimeoutMs: config.sessionCreateTimeoutMs }),
     })
     this.sessions = api.sessions
     this.subagents = api.subagents

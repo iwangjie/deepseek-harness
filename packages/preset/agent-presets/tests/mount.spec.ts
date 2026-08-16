@@ -38,7 +38,7 @@ const ROOTS = [
  * @param roster - roster config, defaulting to the fixture roots.
  * @returns the booted context.
  */
-async function harness(roster: Config = { default: 'standard', roots: ROOTS, includeUserRoot: false }): Promise<Context> {
+async function harness(roster: Config = { default: 'standard', roots: ROOTS, includeUserRoot: false, mountTimeoutMs: 60_000 }): Promise<Context> {
   const ctx = new Context()
   ctx.baseUrl = pathToFileURL(FIXTURES).href + '/'
   await ctx.plugin(Loader)
@@ -94,7 +94,7 @@ describe('composing an agent from a preset', () => {
       join(presetDir, COMPOSITION_FILE),
       `- id: only\n  name: ${plugin}\n  config:\n    tool: absolute\n`,
     )
-    const scoped = await harness({ default: 'absolute', roots: [{ path: root, trust: 'user' }], includeUserRoot: false })
+    const scoped = await harness({ default: 'absolute', roots: [{ path: root, trust: 'user' }], includeUserRoot: false, mountTimeoutMs: 60_000 })
     const imported = vi.spyOn(scoped.loader.internal!, 'import')
 
     await agentOn(scoped, 'sess-absolute-plugin')
@@ -331,7 +331,7 @@ describe('the preset roster', () => {
 
     // `not-a-preset` is the fixture ghost: no composition file, listed broken.
     expect(listed.map(preset => preset.id).sort())
-      .toEqual(['broken', 'isolated', 'late', 'leaky', 'minimal', 'not-a-preset', 'pending', 'standard', 'two-broken'])
+      .toEqual(['broken', 'hangs', 'isolated', 'late', 'leaky', 'minimal', 'not-a-preset', 'pending', 'standard', 'two-broken'])
     expect(listed.find(preset => preset.id === 'standard')?.trust).toBe('system')
     expect(listed.find(preset => preset.id === 'not-a-preset')?.broken).toMatch(/is missing/)
   })
@@ -347,7 +347,7 @@ describe('composing from a broken preset', () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-preset-broken-'))
     await mkdir(join(root, 'damaged'))
     await writeFile(join(root, 'damaged', COMPOSITION_FILE), composition)
-    return await harness({ default: 'damaged', roots: [{ path: root, trust: 'user' as const }], includeUserRoot: false })
+    return await harness({ default: 'damaged', roots: [{ path: root, trust: 'user' as const }], includeUserRoot: false, mountTimeoutMs: 60_000 })
   }
 
   it('refuses the mount up front with the discovery-reported reason', async () => {
@@ -380,7 +380,7 @@ describe('a roster with nothing in it', () => {
   it('says so instead of naming an empty list of candidates', async () => {
     const bare = new Context()
     await bare.plugin(Loader)
-    await bare.plugin(AgentPresets, { default: 'standard', roots: [], includeUserRoot: false })
+    await bare.plugin(AgentPresets, { default: 'standard', roots: [], includeUserRoot: false, mountTimeoutMs: 60_000 })
 
     await expect(bare.agentPresets.resolve())
       .rejects.toThrow(/preset "standard" not found \(available: none\)/)
@@ -534,7 +534,7 @@ describe('replacing a composition', () => {
     // exactly right there and the diagnostic must stay silent. Opting out is
     // what makes this rosterless — empty `roots` alone would still derive the
     // harness-home root, which is a roster like any other.
-    const rosterless = await harness({ default: 'standard', roots: [], includeUserRoot: false })
+    const rosterless = await harness({ default: 'standard', roots: [], includeUserRoot: false, mountTimeoutMs: 60_000 })
     const warnings: string[] = []
     rosterless.logger.warn = ((message: unknown) => { warnings.push(String(message)) }) as typeof rosterless.logger.warn
 
@@ -623,7 +623,7 @@ describe('editing a composition file', () => {
     await mkdir(join(root, id))
     const path = join(root, id, COMPOSITION_FILE)
     await writeFile(path, rowFor('before'))
-    const scoped = await harness({ default: id, roots: [{ path: root, trust: 'user' as const }], includeUserRoot: false })
+    const scoped = await harness({ default: id, roots: [{ path: root, trust: 'user' as const }], includeUserRoot: false, mountTimeoutMs: 60_000 })
     return { scoped, path }
   }
 
@@ -733,4 +733,38 @@ describe('editing a composition file', () => {
 
     expect(livePresetMounts().filter(mount => mount.presetId === 'stale')).toHaveLength(1)
   })
+})
+
+describe('a mount that never settles', () => {
+  it('releases the standing slot after the deadline so a later session retries fresh', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-preset-hangs-'))
+    const presetDir = join(root, 'hangs')
+    await mkdir(presetDir)
+    const path = join(presetDir, COMPOSITION_FILE)
+    await writeFile(path, `- id: hangs\n  name: ${join(FIXTURES, 'plugins', 'hangs-tla.js')}\n`)
+    const scoped = await harness({
+      default: 'hangs',
+      roots: [{ path: root, trust: 'user' as const }],
+      includeUserRoot: false,
+      mountTimeoutMs: 100,
+    })
+
+    // The composition's plugin module has a top-level await that never
+    // settles: without the deadline this first call (and every later session
+    // of the preset) would await the same hung mount forever.
+    const first = agentOn(scoped, 'sess-hangs-first', 'hangs')
+    await expect(first).rejects.toThrow(/PRESET_MOUNT_TIMEOUT/)
+    expect(livePresetMounts().filter(mount => mount.presetId === 'hangs')).toHaveLength(0)
+
+    // The standing slot was released: a readable composition lets a later
+    // session mount fresh instead of inheriting the hung attempt.
+    await writeFile(path, '[]\n')
+    const agent = await agentOn(scoped, 'sess-hangs-second', 'hangs')
+    expect(toolNames(scoped, agent)).toEqual([])
+
+    // Release the stuck module import before teardown, or the root dispose
+    // waits on the abandoned mount's pending load forever.
+    ;(globalThis as { __dshHangRelease?: () => void }).__dshHangRelease?.()
+    await scoped.fiber.dispose()
+  }, 30_000)
 })

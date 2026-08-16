@@ -152,3 +152,32 @@ describe('API Remote Agent resolver races', () => {
     await ctx.fiber.dispose()
   })
 })
+
+describe('a resume that never settles', () => {
+  it('rejects after the deadline and releases the slot so the next call retries fresh', async () => {
+    const ctx = await createContext()
+    const sessionId = sid('hung-resume')
+    const meta = header(sessionId)
+    provideSession(ctx, meta, () => Promise.resolve({ meta, events: [] }))
+    let attempts = 0
+    vi.spyOn(ctx.agents, 'resume').mockImplementation(async () => {
+      attempts++
+      if (attempts === 1) return new Promise(() => {}) // never settles
+      const session = ctx.sessions.create(sessionId, { meta: { cwd: '/proj' } })
+      return { agent: stubAgent(ctx, session), dispose: () => Promise.resolve() }
+    })
+
+    const resolver = createApiRemoteAgentResolver(ctx, { resumeTimeoutMs: 50 })
+    const first = resolver(sessionId)
+    const firstResult = await first
+    expect(firstResult).toMatchObject({ error: { code: 'internal' } })
+    if ('error' in firstResult) expect(firstResult.error.message).toContain('AGENT_RESUME_TIMEOUT')
+
+    // The single-flight slot was released: the next call resumes fresh.
+    const second = await resolver(sessionId)
+    expect(second).toMatchObject({ agent: { id: sessionId } })
+    expect(attempts).toBe(2)
+
+    await ctx.fiber.dispose()
+  })
+})

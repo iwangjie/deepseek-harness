@@ -4,6 +4,7 @@ import {
   deadline,
   idleWatchdog,
   MAX_TIMER_DELAY_MS,
+  settleWithin,
   timeoutOf,
   TimeoutReason,
 } from '@deepseek-ai/dsh-timeout'
@@ -287,5 +288,45 @@ describe('idleWatchdog', () => {
     void watchdog.next(iterator)
     await expect(watchdog.next(iterator)).rejects.toThrow(/already outstanding/)
     pending.resolve({ done: true, value: undefined })
+  })
+})
+
+describe('settleWithin', () => {
+  it('resolves with the promise value before the deadline', async () => {
+    await expect(settleWithin(Promise.resolve('ok'), 1000, 'X')).resolves.toBe('ok')
+  })
+
+  it('rejects with the original error', async () => {
+    await expect(settleWithin(Promise.reject(new Error('boom')), 1000, 'X')).rejects.toThrow('boom')
+  })
+
+  it('rejects with a TimeoutReason when the deadline wins and runs cleanup once', async () => {
+    vi.useFakeTimers()
+    try {
+      let cleaned = 0
+      const pending = settleWithin(new Promise(() => {}), 100, 'X', () => { cleaned++ })
+      const assertion = expect(pending).rejects.toMatchObject({ name: 'TimeoutReason', code: 'X', timeoutMs: 100 })
+      await vi.advanceTimersByTimeAsync(100)
+      await assertion
+      expect(cleaned).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not run cleanup on a normal settle', async () => {
+    vi.useFakeTimers()
+    try {
+      let cleaned = 0
+      await expect(settleWithin(Promise.resolve(1), 100, 'X', () => { cleaned++ })).resolves.toBe(1)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(cleaned).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('rejects an invalid deadline', () => {
+    expect(() => settleWithin(Promise.resolve(1), 0, 'X')).toThrow(/positive finite/)
   })
 })

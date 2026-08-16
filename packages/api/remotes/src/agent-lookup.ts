@@ -6,7 +6,10 @@ import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import { TypertLookupFailure } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
+import { singleFlight } from '@deepseek-ai/dsh-timeout'
 
+/** Default deadline bounding one cold resume attempt; a hung resume must fail the session loudly, never poison the single-flight slot. */
+const DEFAULT_RESUME_TIMEOUT_MS = 120_000
 /** Caller-facing failures preserved by the Gateway's RPC adapter. */
 export type ApiRemoteLookupError =
   | { readonly code: 'agent-busy'; readonly message: string; readonly details: { readonly reason: string } }
@@ -20,6 +23,13 @@ export type ApiRemoteAgentResult =
 
 /** Resume configuration supplied by the owning Host composition. */
 export interface ApiRemoteAgentOptions {
+  /**
+   * Deadline for one cold resume attempt, in milliseconds. A resume that never
+   * settles (a wedged agent rebuild, a stuck preset mount) must fail loud and
+   * release the single-flight slot so the next call retries, never poison every
+   * request for the session.
+   */
+  readonly resumeTimeoutMs?: number
   /** Read the per-Agent defaults when a cold identity must resume. */
   readonly agentOptions?: () => AgentOptions
   /**
@@ -140,37 +150,29 @@ export function createApiRemoteAgentResolver(
     if (attached !== undefined && hasApiRemoteSubagentOwner(ctx, attached, undefined)) {
       return { error: apiRemoteSubagentOwnershipError(sessionId) }
     }
-    let resume = resumes.get(sessionId)
-    if (resume === undefined) {
-      resume = (async () => {
-        try {
-          const inspected = await inspectApiRemoteSession(ctx, sessionId)
-          if (hasApiRemoteSubagentOwner(ctx, { header: inspected.meta }, undefined)) {
-            throw new ApiRemoteSubagentSessionOwnership(sessionId)
-          }
-          // Built from the inspected session before the published re-checks
-          // below, so those stay adjacent to `resume` and a Host setup that
-          // awaits (composing a preset, say) does not widen the collision
-          // window.
-          const setup = options.setup === undefined ? undefined : await options.setup(inspected)
-          const publishedSession = ctx.sessions.get(sessionId)
-          const publishedAgent = ctx.agents.get(sessionId)
-          if (publishedSession !== undefined
-            && hasApiRemoteSubagentOwner(ctx, publishedSession, publishedAgent)) {
-            throw new ApiRemoteSubagentSessionOwnership(sessionId)
-          }
-          const handle = await ctx.agents.resume({
-            resumeSessionId: sessionId,
-            ...options.agentOptions === undefined ? {} : { agentOptions: options.agentOptions() },
-            ...setup === undefined ? {} : { setup },
-          })
-          return handle.agent
-        } finally {
-          resumes.delete(sessionId)
-        }
-      })()
-      resumes.set(sessionId, resume)
-    }
+    const resume = singleFlight(resumes, sessionId, () => (async () => {
+      const inspected = await inspectApiRemoteSession(ctx, sessionId)
+      if (hasApiRemoteSubagentOwner(ctx, { header: inspected.meta }, undefined)) {
+        throw new ApiRemoteSubagentSessionOwnership(sessionId)
+      }
+      // Built from the inspected session before the published re-checks
+      // below, so those stay adjacent to `resume` and a Host setup that
+      // awaits (composing a preset, say) does not widen the collision
+      // window.
+      const setup = options.setup === undefined ? undefined : await options.setup(inspected)
+      const publishedSession = ctx.sessions.get(sessionId)
+      const publishedAgent = ctx.agents.get(sessionId)
+      if (publishedSession !== undefined
+        && hasApiRemoteSubagentOwner(ctx, publishedSession, publishedAgent)) {
+        throw new ApiRemoteSubagentSessionOwnership(sessionId)
+      }
+      const handle = await ctx.agents.resume({
+        resumeSessionId: sessionId,
+        ...options.agentOptions === undefined ? {} : { agentOptions: options.agentOptions() },
+        ...setup === undefined ? {} : { setup },
+      })
+      return handle.agent
+    })(), options.resumeTimeoutMs ?? DEFAULT_RESUME_TIMEOUT_MS, 'AGENT_RESUME_TIMEOUT')
     try {
       return { agent: await resume }
     } catch (error: unknown) {

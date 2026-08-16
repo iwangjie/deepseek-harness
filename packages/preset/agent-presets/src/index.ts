@@ -29,12 +29,16 @@ import { bindScopeParent, createScope, scopeOf, type Scope, type ScopeKey, type 
 import type {} from '@deepseek-ai/dsh-agent'
 import { settingsNamespace, type SettingsScope, type default as SettingsService } from '@deepseek-ai/dsh-settings'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { MAX_TIMER_DELAY_MS, settleWithin, TimeoutReason } from '@deepseek-ai/dsh-timeout'
 import { discoverPresets, USER_PRESET_DIR } from './discovery.ts'
 import { copyComposition, deleteComposition, readComposition } from './authoring.ts'
 import { mountPreset, serviceForAgent, standingMountFor } from './mount.ts'
 import { PresetExistsError } from './authoring.ts'
 import { PresetMountError, UnknownPresetError, type AgentPreset, type Config, type PresetRoot } from './preset.ts'
 import type {} from './types.ts'
+
+/** Default deadline bounding one standing preset mount. */
+const DEFAULT_MOUNT_TIMEOUT_MS = 60_000
 
 /** Settings namespace carrying the user's chosen default preset. */
 export const SETTINGS_NAMESPACE = 'agent-presets'
@@ -90,6 +94,7 @@ export class AgentPresets extends Service {
       trust: z.union(['system', 'user'] as const).default('user'),
     })).default([]),
     includeUserRoot: z.boolean().default(true),
+    mountTimeoutMs: z.natural().max(MAX_TIMER_DELAY_MS).default(60_000),
   }) as z<Config>
 
   /**
@@ -521,11 +526,20 @@ export class AgentPresets extends Service {
         if (stamp === undefined) {
           throw new PresetMountError(preset.id, `composition file is unreadable: ${preset.path}`)
         }
-        await mountPreset(scope.ctx, preset)
+        // A mount that never settles must not poison the standing slot: the
+        // catch below deletes the map entry, so a later session retries fresh.
+        await settleWithin(mountPreset(scope.ctx, preset), this.config.mountTimeoutMs ?? DEFAULT_MOUNT_TIMEOUT_MS, 'PRESET_MOUNT_TIMEOUT')
         return { key, scope, stamp }
       } catch (error) {
         this.standing.delete(preset.id)
-        await scope.dispose()
+        if (error instanceof TimeoutReason) {
+          // A mount that missed its deadline is pathological: its teardown
+          // can hang on the same stuck load, so release the slot and surface
+          // the timeout without awaiting a dispose that may never settle.
+          void scope.dispose().catch(() => { /* the stuck subtree has no reachable teardown failure */ })
+        } else {
+          await scope.dispose()
+        }
         throw error
       }
     })()

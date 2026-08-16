@@ -34,6 +34,7 @@ import {
   SETTINGS_NAMESPACE as AGENT_PRESET_SETTINGS_NAMESPACE, UnknownPresetError,
 } from '@deepseek-ai/dsh-agent-presets'
 import type { PresetBearingSession } from '@deepseek-ai/dsh-agent-presets'
+import { singleFlight } from '@deepseek-ai/dsh-timeout'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {
   ApiProxy, ConfigurableProviderView, CredentialView, GoalRef, HistoryEntry, HostFrame,
@@ -660,6 +661,12 @@ export interface ApiProxyDefaults {
   /** Maximum artifact size eligible for one cold blankness read. */
   coldBlankProbeMaxBytes?: number
   /**
+   * Deadline for one session create/resume attempt; defaults to 120 seconds.
+   * A never-settling attempt must fail loud and release the single-flight
+   * slot (see ensureSession).
+   */
+  sessionCreateTimeoutMs?: number
+  /**
    * Whether handing a path to the native opener can work at all — the
    * `hasDocument` capability the preset roster reports, and the switch
    * between opening a preset directory and answering its path as text.
@@ -1103,6 +1110,9 @@ function changedWorkspaceView(workspaceId: string, value: unknown): WorkspaceVie
  * @param defaults - host routing and project-directory defaults.
  * @returns the ApiProxy implementation.
  */
+/** Default deadline bounding one session create/resume attempt. */
+export const DEFAULT_SESSION_CREATE_TIMEOUT_MS = 120_000
+
 export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiProxy {
   const sessionExportCompressionLevel = defaults.sessionExportCompressionLevel
     ?? DEFAULT_SESSION_LOG_COMPRESSION_LEVEL
@@ -1621,79 +1631,76 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
     checkPersistedIdentity: boolean,
     presetId?: string,
   ): Promise<Agent> {
-    let creation = sessionCreations.get(sessionId)
-    if (creation === undefined) {
-      creation = (async () => {
-        const attached = ctx.sessions.get(sessionId)
-        const live = ctx.agents.get(sessionId)
-        if (attached !== undefined && hasSubagentOwner(attached, live)) {
+    // A create/resume that never settles must not poison the single-flight
+    // slot: singleFlight releases it on settle or timeout, so a later request
+    // retries fresh instead of awaiting the hung attempt forever.
+    const creation = singleFlight(sessionCreations, sessionId, () => (async () => {
+      const attached = ctx.sessions.get(sessionId)
+      const live = ctx.agents.get(sessionId)
+      if (attached !== undefined && hasSubagentOwner(attached, live)) {
+        throw new SubagentSessionOwnership(sessionId)
+      }
+      if (live !== undefined) return live
+
+      const persistence = checkPersistedIdentity ? ctx.get('sessionPersistence') : undefined
+      const stored = persistence === undefined
+        ? undefined
+        : (await persistence.list()).find(header => header.id === sessionId)
+      if (persistence !== undefined && stored !== undefined) {
+        const inspected = await persistence.inspect(sessionId)
+        // Ownership first: explicit-id adoption of a session-backed
+        // subagent must answer `agent-busy` regardless of the requested
+        // cwd (the api/commands.ts contract), not a cwd conflict.
+        if (hasSubagentOwner({ header: inspected.meta }, undefined)) {
           throw new SubagentSessionOwnership(sessionId)
         }
-        if (live !== undefined) return live
-
-        const persistence = checkPersistedIdentity ? ctx.get('sessionPersistence') : undefined
-        const stored = persistence === undefined
-          ? undefined
-          : (await persistence.list()).find(header => header.id === sessionId)
-        if (persistence !== undefined && stored !== undefined) {
-          const inspected = await persistence.inspect(sessionId)
-          // Ownership first: explicit-id adoption of a session-backed
-          // subagent must answer `agent-busy` regardless of the requested
-          // cwd (the api/commands.ts contract), not a cwd conflict.
-          if (hasSubagentOwner({ header: inspected.meta }, undefined)) {
-            throw new SubagentSessionOwnership(sessionId)
-          }
-          if (inspected.meta.cwd !== cwd) {
-            throw new SessionCwdConflict(sessionId, cwd, inspected.meta.cwd)
-          }
-          // Resolved from the log, not the header: a session that switched
-          // while blank ran every turn under the newer composition.
-          const storedPreset = resolveSessionPreset({ header: inspected.meta, events: inspected.events })
-          assertPresetUnchanged(sessionId, presetId, storedPreset)
-          // The stored preset wins over anything the request names: a resumed
-          // session's history was produced under that composition, and
-          // rebuilding it differently would replay tool calls the model can no
-          // longer make.
-          return (await ctx.agents.resume({
-            resumeSessionId: sessionId,
-            agentOptions: agentOptions(),
-            setup: (await composeAgent(storedPreset)).setup,
-          })).agent
+        if (inspected.meta.cwd !== cwd) {
+          throw new SessionCwdConflict(sessionId, cwd, inspected.meta.cwd)
         }
-
-        try {
-          await mkdir(cwd, { recursive: true })
-        } catch (error: unknown) {
-          throw new Error(`failed to ensure project directory "${cwd}": ${String(error)}`, { cause: error })
-        }
-        const composition = await composeAgent(presetId)
-        return (await ctx.agents.create({
-          sessionId,
+        // Resolved from the log, not the header: a session that switched
+        // while blank ran every turn under the newer composition.
+        const storedPreset = resolveSessionPreset({ header: inspected.meta, events: inspected.events })
+        assertPresetUnchanged(sessionId, presetId, storedPreset)
+        // The stored preset wins over anything the request names: a resumed
+        // session's history was produced under that composition, and
+        // rebuilding it differently would replay tool calls the model can no
+        // longer make.
+        return (await ctx.agents.resume({
+          resumeSessionId: sessionId,
           agentOptions: agentOptions(),
-          meta: {
-            cwd,
-            ...composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset },
-          },
-          setup: composition.setup,
+          setup: (await composeAgent(storedPreset)).setup,
         })).agent
-      })().catch((error: unknown) => {
-        // Another Host entry path may have published the same identity while
-        // this operation crossed an asynchronous persistence/filesystem step.
-        const live = ctx.agents.get(sessionId)
-        if (live !== undefined) {
-          if (hasSubagentOwner(live.session, live)) throw new SubagentSessionOwnership(sessionId)
-          return live
-        }
-        const attached = ctx.sessions.get(sessionId)
-        if (attached !== undefined && hasSubagentOwner(attached, undefined)) {
-          throw new SubagentSessionOwnership(sessionId)
-        }
-        throw error
-      }).finally(() => {
-        sessionCreations.delete(sessionId)
-      })
-      sessionCreations.set(sessionId, creation)
-    }
+      }
+
+      try {
+        await mkdir(cwd, { recursive: true })
+      } catch (error: unknown) {
+        throw new Error(`failed to ensure project directory "${cwd}": ${String(error)}`, { cause: error })
+      }
+      const composition = await composeAgent(presetId)
+      return (await ctx.agents.create({
+        sessionId,
+        agentOptions: agentOptions(),
+        meta: {
+          cwd,
+          ...composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset },
+        },
+        setup: composition.setup,
+      })).agent
+    })().catch((error: unknown) => {
+      // Another Host entry path may have published the same identity while
+      // this operation crossed an asynchronous persistence/filesystem step.
+      const live = ctx.agents.get(sessionId)
+      if (live !== undefined) {
+        if (hasSubagentOwner(live.session, live)) throw new SubagentSessionOwnership(sessionId)
+        return live
+      }
+      const attached = ctx.sessions.get(sessionId)
+      if (attached !== undefined && hasSubagentOwner(attached, undefined)) {
+        throw new SubagentSessionOwnership(sessionId)
+      }
+      throw error
+    }), defaults.sessionCreateTimeoutMs ?? DEFAULT_SESSION_CREATE_TIMEOUT_MS, 'SESSION_CREATE_TIMEOUT')
     const agent = await creation
     if (hasSubagentOwner(agent.session, agent)) throw new SubagentSessionOwnership(sessionId)
     // Beside the cwd check for the same reason, and after the await so it

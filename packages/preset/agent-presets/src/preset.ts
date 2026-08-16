@@ -59,6 +59,14 @@ export interface Config {
    * configured root. False mounts a roster over `roots` alone.
    */
   includeUserRoot: boolean
+  /**
+   * Deadline for one standing mount attempt, in milliseconds. A composition
+   * that never settles (a stuck module import, a wedged plugin) must fail
+   * loud and release the standing slot so a later session retries, never
+   * poison every session of the preset.
+   * @default 60000
+   */
+  mountTimeoutMs?: number
 }
 
 /**

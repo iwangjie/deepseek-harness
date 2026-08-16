@@ -173,6 +173,77 @@ export function idleWatchdog(
 }
 
 /**
+ * Race a promise against a fixed deadline, rejecting with a {@link TimeoutReason}
+ * when the deadline wins. `cleanup` runs exactly once on timeout — single-flight
+ * slots (agent resume/create and preset-mount dedup maps) use it to release a
+ * hung attempt so the next caller retries instead of awaiting it forever.
+ *
+ * The timer stays armed (never unref'd): a hung attempt must not let a headless
+ * process exit before the deadline reports it. The raced promise keeps running
+ * after a timeout; a late settle is discarded (its cleanup/identity guards make
+ * it harmless, and for agent attempts a late completion still publishes the
+ * agent, which the next call adopts).
+ *
+ * @param promise - the attempt to bound.
+ * @param timeoutMs - deadline in milliseconds; must be positive and finite.
+ * @param code - capability-owned code stamped on the {@link TimeoutReason}.
+ * @param cleanup - optional once-only timeout hook, typically a map-slot release.
+ * @returns the promise's value, or a rejection carrying the original error or the timeout.
+ */
+export function settleWithin<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  code: string,
+  cleanup?: () => void,
+): Promise<T> {
+  assertTimerDelay(timeoutMs, 'settleWithin timeoutMs')
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup?.()
+      reject(new TimeoutReason(code, timeoutMs))
+    }, timeoutMs)
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value) },
+      (error) => { clearTimeout(timer); reject(error) },
+    )
+  })
+}
+
+/**
+ * Deduplicate concurrent attempts for one key and bound each attempt by a
+ * deadline. The slot releases when the attempt settles OR the deadline wins,
+ * so a hung attempt can never poison later callers — they retry fresh instead
+ * of awaiting the same hung promise forever.
+ *
+ * @param map - the single-flight slot map keyed by identity.
+ * @param key - the identity whose attempt is deduplicated (session id, preset id).
+ * @param start - starts one attempt when no slot is held.
+ * @param timeoutMs - deadline in milliseconds; must be positive and finite.
+ * @param code - capability-owned code stamped on the {@link TimeoutReason}.
+ * @returns the shared attempt, bounded by the deadline.
+ */
+export function singleFlight<K, T>(
+  map: Map<K, Promise<T>>,
+  key: K,
+  start: () => Promise<T>,
+  timeoutMs: number,
+  code: string,
+): Promise<T> {
+  const existing = map.get(key)
+  if (existing !== undefined) return existing
+  const attempt = start()
+  const bounded = settleWithin(attempt, timeoutMs, code, () => {
+    if (map.get(key) === bounded) map.delete(key)
+  })
+  map.set(key, bounded)
+  void bounded.then(
+    () => { if (map.get(key) === bounded) map.delete(key) },
+    () => { if (map.get(key) === bounded) map.delete(key) },
+  )
+  return bounded
+}
+
+/**
  * Recover a timeout reason from a reason-bearing object. Supplying `code`
  * distinguishes this deadline from a nested upstream deadline; a foreign code
  * follows the ordinary cancellation path.
